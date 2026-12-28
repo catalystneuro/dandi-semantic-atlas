@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
+    inputs:
+      refit:
+        description: Redraw the whole map (every position, topic and color may change)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,6 +21,7 @@ concurrency:
 jobs:
   rebuild-map:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,17 +40,17 @@ jobs:
           path: ~/.cache/huggingface/hub
           key: hf-hub-${{ hashFiles('scripts/build_dataset.py') }}
           restore-keys: hf-hub-
-      - name: Fetch metadata and rebuild map
-        run: python scripts/build_dataset.py
+      - name: Fetch metadata and update map
+        run: python scripts/build_dataset.py ${{ inputs.refit && '--refit' || '' }}
       - name: Commit refreshed data
         run: |
-          if git diff --quiet -- public/data/dandisets.json; then
+          git add public/data/dandisets.json state/embeddings.jsonl
+          if git diff --cached --quiet; then
             echo "Map data is already current"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add public/data/dandisets.json
           git commit -m "data: refresh DANDI atlas"
           git push
       - name: Publish refreshed map
