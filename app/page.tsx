@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { buildIndex, search } from "./search";
 
 type Dandiset = {
   id: string; title: string; description: string; x: number; y: number; z: number;
@@ -17,6 +18,27 @@ type ColorMode = "topic" | "species";
 type Group = { key: string; label: string; color: string; count: number; terms: string[] };
 const SPECIES_PALETTE = ["#2c7a66", "#e07a4e", "#6b66a9", "#d6a73c", "#4386a6", "#a75873", "#76a657", "#8b6b4e", "#41a0a0", "#bc5960", "#8c65a4", "#c07a2c"];
 const OTHER_COLOR = "#9aa4ae";
+
+type View = { zoom: number; rotX: number; rotY: number };
+const DEFAULT_VIEW: View = { zoom: 1, rotX: -0.18, rotY: 0.42 };
+const clampTilt = (rotX: number) => Math.max(-1.35, Math.min(1.35, rotX));
+
+/** Turn the map so that a dataset faces the viewer, which puts it in the middle of the frame. */
+const viewFacing = (d: Dandiset): View => {
+  const px = d.x - .5; const py = d.y - .5; const pz = d.z - .5;
+  return { zoom: 1, rotX: clampTilt(Math.atan2(py, Math.hypot(px, pz))), rotY: Math.atan2(px, pz) };
+};
+
+/** Rotate a dataset and apply perspective. The result is in map units, centered on zero. */
+const project = (d: Dandiset, view: View) => {
+  const px = (d.x - .5) * 2; const py = (d.y - .5) * 2; const pz = (d.z - .5) * 2;
+  const cy = Math.cos(view.rotY); const sy = Math.sin(view.rotY);
+  const cx = Math.cos(view.rotX); const sx = Math.sin(view.rotX);
+  const x1 = px * cy - pz * sy; const z1 = px * sy + pz * cy;
+  const y1 = py * cx - z1 * sx; const depth = py * sx + z1 * cx;
+  const perspective = 1 / (1.7 - depth * .34);
+  return { x: x1 * perspective, y: y1 * perspective, depth, perspective };
+};
 
 const formatBytes = (bytes: number) => {
   if (!bytes) return "—";
@@ -36,34 +58,30 @@ function Description({ text }: { text: string }) {
   </>;
 }
 
-function MapCanvas({ data, groups, keyOf, activeKeys, query, selected, onSelect }: {
+function MapCanvas({ data, groups, keyOf, activeKeys, matching, selected, onSelect, view, setView }: {
   data: ArchiveData; groups: Group[]; keyOf: (d: Dandiset) => string; activeKeys: Set<string>;
-  query: string; selected: Dandiset | null; onSelect: (d: Dandiset) => void;
+  matching: Set<string> | null; selected: Dandiset | null; onSelect: (d: Dandiset) => void;
+  view: View; setView: React.Dispatch<React.SetStateAction<View>>;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const [hovered, setHovered] = useState<Dandiset | null>(null);
-  const defaultView = { zoom: 1, rotX: -0.18, rotY: 0.42 };
-  const [view, setView] = useState(defaultView);
   const drag = useRef<{ x: number; y: number; rotX: number; rotY: number } | null>(null);
-  const normalizedQuery = query.trim().toLowerCase();
   const colorMap = useMemo(() => new Map(groups.map((g) => [g.key, g.color])), [groups]);
 
-  const visible = useMemo(() => data.dandisets.filter((d) => {
-    if (!activeKeys.has(keyOf(d))) return false;
-    if (!normalizedQuery) return true;
-    return `${d.id} ${d.title} ${d.description} ${d.keywords.join(" ")} ${d.species.join(" ")}`.toLowerCase().includes(normalizedQuery);
-  }), [data, activeKeys, keyOf, normalizedQuery]);
+  const visible = useMemo(() => data.dandisets.filter((d) => activeKeys.has(keyOf(d)) && (!matching || matching.has(d.id))),
+    [data, activeKeys, keyOf, matching]);
+
+  // How far the points reach in the opening view, so that none of them starts outside the frame.
+  const reach = useMemo(() => data.dandisets.reduce((max, d) => {
+    const p = project(d, DEFAULT_VIEW);
+    return { x: Math.max(max.x, Math.abs(p.x)), y: Math.max(max.y, Math.abs(p.y)) };
+  }, { x: .01, y: .01 }), [data]);
 
   const pointAt = (d: Dandiset, w: number, h: number) => {
-    const px = (d.x - .5) * 2; const py = (d.y - .5) * 2; const pz = (d.z - .5) * 2;
-    const cy = Math.cos(view.rotY); const sy = Math.sin(view.rotY);
-    const cx = Math.cos(view.rotX); const sx = Math.sin(view.rotX);
-    const x1 = px * cy - pz * sy; const z1 = px * sy + pz * cy;
-    const y1 = py * cx - z1 * sx; const depth = py * sx + z1 * cx;
-    const perspective = 1 / (1.7 - depth * .34);
-    const size = Math.min(w, h) * .82 * view.zoom;
-    return { x: w / 2 + x1 * size * perspective, y: h / 2 + y1 * size * perspective, depth, scale: Math.max(.72, Math.min(1.28, perspective * 1.7)) };
+    const p = project(d, view);
+    const size = Math.min(Math.min(w, h) * .82, (w / 2 - 14) / reach.x, (h / 2 - 14) / reach.y) * view.zoom;
+    return { x: w / 2 + p.x * size, y: h / 2 + p.y * size, depth: p.depth, scale: Math.max(.72, Math.min(1.28, p.perspective * 1.7)) };
   };
 
   useEffect(() => {
@@ -82,12 +100,15 @@ function MapCanvas({ data, groups, keyOf, activeKeys, query, selected, onSelect 
       ctx.strokeStyle = "rgba(25,42,38,.055)"; ctx.lineWidth = 1;
       for (let x = 0; x < rect.width; x += 42) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, rect.height); ctx.stroke(); }
       for (let y = 0; y < rect.height; y += 42) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(rect.width, y); ctx.stroke(); }
-      const projected = visible.map((d) => ({ d, p: pointAt(d, rect.width, rect.height) })).sort((a, b) => a.p.depth - b.p.depth);
+      const projected = visible.map((d) => ({ d, p: pointAt(d, rect.width, rect.height) }))
+        // Far points first; the selected one last, so it is never covered.
+        .sort((a, b) => Number(a.d.id === selected?.id) - Number(b.d.id === selected?.id) || a.p.depth - b.p.depth);
       projected.forEach(({ d, p }) => {
         const isSelected = selected?.id === d.id; const isHovered = hovered?.id === d.id;
         if (isSelected || isHovered) {
           ctx.beginPath(); ctx.arc(p.x, p.y, (isSelected ? 11 : 9) * p.scale, 0, Math.PI * 2);
           ctx.fillStyle = "rgba(255,255,255,.9)"; ctx.fill();
+          if (isSelected) { ctx.strokeStyle = "#172a25"; ctx.lineWidth = 1.5; ctx.stroke(); }
         }
         ctx.beginPath(); ctx.arc(p.x, p.y, (isSelected ? 6.5 : isHovered ? 5.5 : 3.4) * p.scale, 0, Math.PI * 2);
         ctx.fillStyle = colorMap.get(keyOf(d)) ?? "#55766f"; ctx.globalAlpha = isSelected || isHovered ? 1 : .55 + p.scale * .2; ctx.fill(); ctx.globalAlpha = 1;
@@ -96,7 +117,7 @@ function MapCanvas({ data, groups, keyOf, activeKeys, query, selected, onSelect 
     draw();
     const observer = new ResizeObserver(draw); observer.observe(frame);
     return () => observer.disconnect();
-  }, [visible, colorMap, keyOf, selected, hovered, view]);
+  }, [visible, colorMap, keyOf, selected, hovered, view, reach]);
 
   const findPoint = (clientX: number, clientY: number) => {
     const rect = canvasRef.current!.getBoundingClientRect();
@@ -111,16 +132,17 @@ function MapCanvas({ data, groups, keyOf, activeKeys, query, selected, onSelect 
     <canvas ref={canvasRef} aria-label={`Rotatable three-dimensional map of ${visible.length} DANDI datasets`}
       onPointerMove={(e) => {
         const d = drag.current;
-        if (d) { setView((v) => ({ ...v, rotY: d.rotY + (e.clientX - d.x) * .008, rotX: Math.max(-1.35, Math.min(1.35, d.rotX + (e.clientY - d.y) * .008)) })); return; }
+        if (d) { setView((v) => ({ ...v, rotY: d.rotY + (e.clientX - d.x) * .008, rotX: clampTilt(d.rotX + (e.clientY - d.y) * .008) })); return; }
         setHovered(findPoint(e.clientX, e.clientY));
       }}
       onPointerDown={(e) => { const hit = findPoint(e.clientX, e.clientY); if (hit) onSelect(hit); else { e.currentTarget.setPointerCapture(e.pointerId); drag.current = { x: e.clientX, y: e.clientY, rotX: view.rotX, rotY: view.rotY }; } }}
       onPointerUp={() => { drag.current = null; }} onPointerLeave={() => { drag.current = null; setHovered(null); }} />
-    <div className="map-caption"><span className="pulse" /> {visible.length.toLocaleString()} datasets · drag to rotate</div>
+    <div className="map-caption"><span className="pulse" /> {visible.length.toLocaleString()} {visible.length === 1 ? "dataset" : "datasets"} · drag to rotate</div>
+    {matching?.size === 0 && <div className="no-matches" role="status"><b>No datasets match this search</b><span>Try fewer or more general words.</span></div>}
     <div className="zoom-controls" aria-label="Map zoom controls">
       <button onClick={() => setView((v) => ({ ...v, zoom: Math.min(2.8, v.zoom * 1.22) }))} aria-label="Zoom in">+</button>
       <button onClick={() => setView((v) => ({ ...v, zoom: Math.max(.7, v.zoom / 1.22) }))} aria-label="Zoom out">−</button>
-      <button className="reset" onClick={() => setView(defaultView)}>Reset</button>
+      <button className="reset" onClick={() => setView(DEFAULT_VIEW)}>Reset</button>
     </div>
     {hovered && <div className="tooltip"><b>{hovered.title}</b><span>DANDI:{hovered.id}</span>{hoveredCluster && <span className="topic"><i style={{ background: hoveredCluster.color }} />{hoveredCluster.label}</span>}</div>}
   </div>;
@@ -129,6 +151,9 @@ function MapCanvas({ data, groups, keyOf, activeKeys, query, selected, onSelect 
 export default function Home() {
   const [data, setData] = useState<ArchiveData | null>(null);
   const [query, setQuery] = useState("");
+  const [suggesting, setSuggesting] = useState(false);
+  const [view, setView] = useState<View>(DEFAULT_VIEW);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [selected, setSelected] = useState<Dandiset | null>(null);
   const [colorMode, setColorMode] = useState<ColorMode>("topic");
   const [activeKeys, setActiveKeys] = useState<Set<string>>(new Set());
@@ -136,9 +161,48 @@ export default function Home() {
 
   useEffect(() => {
     const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
-    fetch(`${basePath}/data/dandisets.json`).then((r) => r.json()).then((d: ArchiveData) => setData(d));
+    fetch(`${basePath}/data/dandisets.json`).then((r) => r.json()).then((d: ArchiveData) => {
+      // Restore a shared link: ?q=<search>&dandiset=<id>&color=species
+      const params = new URLSearchParams(window.location.search);
+      const linked = d.dandisets.find((item) => item.id === params.get("dandiset")?.trim());
+      setQuery(params.get("q") ?? "");
+      if (params.get("color") === "species") setColorMode("species");
+      if (linked) { setSelected(linked); setView(viewFacing(linked)); }
+      setData(d);
+    });
   }, []);
-  const suggestions = useMemo(() => !data || query.trim().length < 2 ? [] : data.dandisets.filter((d) => `${d.title} ${d.description} ${d.keywords.join(" ")}`.toLowerCase().includes(query.toLowerCase())).slice(0, 5), [data, query]);
+
+  // Keep the address bar in step, so the current view can always be shared by copying it.
+  useEffect(() => {
+    if (!data) return;
+    const params = new URLSearchParams(window.location.search);
+    const put = (key: string, value: string) => { if (value) params.set(key, value); else params.delete(key); };
+    put("q", query.trim()); put("dandiset", selected?.id ?? ""); put("color", colorMode === "species" ? "species" : "");
+    const next = `${window.location.pathname}${params.size ? `?${params}` : ""}${window.location.hash}`;
+    // Typing changes the address on every key, and Safari limits how often that may happen.
+    const timer = setTimeout(() => window.history.replaceState(window.history.state, "", next), 250);
+    return () => clearTimeout(timer);
+  }, [data, query, selected, colorMode]);
+
+  // "/" jumps to the search box from anywhere on the page.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const typing = e.target instanceof HTMLElement && e.target.closest("input, textarea, select, [contenteditable]");
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey || typing || showAbout) return;
+      e.preventDefault(); searchRef.current?.focus(); searchRef.current?.select();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showAbout]);
+
+  const index = useMemo(() => buildIndex(data?.dandisets ?? []), [data]);
+  const ranked = useMemo(() => search(index, query), [index, query]);
+  const matching = useMemo(() => (ranked ? new Set(ranked) : null), [ranked]);
+  const suggestions = useMemo(() => {
+    if (!data || !ranked || query.trim().length < 2) return [];
+    const byId = new Map(data.dandisets.map((d) => [d.id, d]));
+    return ranked.slice(0, 5).map((id) => byId.get(id)!);
+  }, [data, ranked, query]);
 
   // The legend/coloring groups: topic regions straight from the data, or species derived on the fly.
   const primarySpecies = (d: Dandiset) => (d.species[0] || "Unspecified").trim();
@@ -165,6 +229,11 @@ export default function Home() {
   if (!data) return <main className="loading"><span className="mark">d</span><p>Charting the archive…</p></main>;
 
   const toggleGroup = (key: string) => setActiveKeys((old) => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); return next; });
+  // Clearing the search brings the neighbors of the chosen dataset back into view.
+  const pickSuggestion = (d: Dandiset) => {
+    setSelected(d); setView(viewFacing(d)); setQuery(""); setSuggesting(false);
+    setActiveKeys((old) => new Set(old).add(keyOf(d)));
+  };
   const selectedCluster = selected ? data.clusters.find((c) => c.id === selected.cluster) : null;
 
   return <main className="app-shell">
@@ -174,10 +243,12 @@ export default function Home() {
     </header>
     <section className="intro">
       <div><p className="eyebrow">A semantic field guide</p><h1>Find data by following ideas.</h1><p>Each point is a Dandiset. Nearby datasets share scientific language, species, methods, and anatomy.</p></div>
-      <div className="search-wrap">
-        <label htmlFor="search">Search titles, abstracts, species, or methods</label>
-        <div className="search"><span>⌕</span><input id="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Try “hippocampus”, “zebrafish”, or “calcium imaging”" /><kbd>/</kbd></div>
-        {suggestions.length > 0 && <div className="suggestions">{suggestions.map((d) => <button key={d.id} onClick={() => { setSelected(d); setQuery(d.title); }}><span>{d.title}</span><small>DANDI:{d.id}</small></button>)}</div>}
+      <div className="search-wrap" onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setSuggesting(false); }}
+        onKeyDown={(e) => { if (e.key === "Escape") { setSuggesting(false); searchRef.current?.focus(); } }}>
+        <label htmlFor="search">Search titles, abstracts, authors, species, or methods</label>
+        <div className="search"><span>⌕</span><input id="search" ref={searchRef} value={query} autoComplete="off" onFocus={() => setSuggesting(true)} onChange={(e) => { setQuery(e.target.value); setSuggesting(true); }} onKeyDown={(e) => { if (e.key === "Enter") setSuggesting(false); }} placeholder="Try “hippocampus”, “zebrafish”, or “calcium imaging”" />
+          {query ? <button className="clear-search" onClick={() => { setQuery(""); searchRef.current?.focus(); }} aria-label="Clear search">×</button> : <kbd>/</kbd>}</div>
+        {suggesting && suggestions.length > 0 && <div className="suggestions" onMouseDown={(e) => e.preventDefault()}>{suggestions.map((d) => <button key={d.id} onClick={() => pickSuggestion(d)}><span>{d.title}</span><small>DANDI:{d.id}</small></button>)}</div>}
       </div>
     </section>
     <section className="workspace">
@@ -190,7 +261,7 @@ export default function Home() {
         <div className="cluster-list">{groups.map((g) => <button key={g.key} className={activeKeys.has(g.key) ? "cluster active" : "cluster"} onClick={() => toggleGroup(g.key)}><span className="dot" style={{ background: g.color }} /><span><b>{g.label}</b><small>{g.count} datasets{g.terms.length ? ` · ${g.terms.slice(0, 3).join(", ")}` : ""}</small></span></button>)}</div>
         <div className="method-note"><b>How to read it</b><p>Distance suggests semantic similarity. Colors show {colorMode === "species" ? "the primary species of each dataset" : "machine-found topic regions"}.</p></div>
       </aside>
-      <MapCanvas data={data} groups={groups} keyOf={keyOf} activeKeys={activeKeys} query={query} selected={selected} onSelect={setSelected} />
+      <MapCanvas data={data} groups={groups} keyOf={keyOf} activeKeys={activeKeys} matching={matching} selected={selected} onSelect={setSelected} view={view} setView={setView} />
       <aside className={selected ? "details open" : "details"}>
         {selected ? <>
           <button className="close" onClick={() => setSelected(null)} aria-label="Close details">×</button>

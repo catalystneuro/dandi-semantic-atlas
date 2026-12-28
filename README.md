@@ -6,6 +6,10 @@ An interactive semantic map for discovering datasets in the [DANDI Archive](http
 
 Only Dandisets containing at least one file are included in the map.
 
+## Sharing a view
+
+The address bar follows what is on screen, so copying it shares the current search and dataset. For example, [`?dandiset=000054`](https://catalystneuro.github.io/dandi-semantic-atlas/?dandiset=000054) opens one Dandiset and [`?q=zebrafish&color=species`](https://catalystneuro.github.io/dandi-semantic-atlas/?q=zebrafish&color=species) opens a search colored by species.
+
 ## Local development
 
 ```bash
