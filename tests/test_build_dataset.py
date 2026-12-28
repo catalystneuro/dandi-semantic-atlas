@@ -1,0 +1,112 @@
+"""Tests for the incremental map update. Run: python -m unittest discover tests"""
+
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+import build_dataset as atlas  # noqa: E402
+
+VECTORS = {"a": [1, 0, 0], "b": [0, 1, 0], "c": [0, 0, 1]}
+
+
+def fake_embed(documents):
+    """The first letter of a title picks the direction; its length adds a small offset."""
+    vectors = np.array([VECTORS[d[0]] for d in documents], dtype=np.float32)
+    vectors[:, 0] += [0.001 * len(d) for d in documents]
+    return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+
+
+def dataset(identifier, title):
+    return {"id": identifier, "title": title, "files": 1, "document": title}
+
+
+class UpdateTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.output = Path(folder.name) / "map.json"
+        self.state = Path(folder.name) / "embeddings.jsonl"
+        self.catalog = {f"{i:06d}": dataset(f"{i:06d}", ("a" if i < 20 else "b") + "x" * (i % 5)) for i in range(40)}
+        points = [{"id": k, "x": 0.1 if i < 20 else 0.9, "y": i / 40, "z": 0.5, "cluster": int(i >= 20)} for i, k in enumerate(self.catalog)]
+        rows = [{"id": t, "label": f"T{t}", "count": 20, "color": "#000000", "terms": []} for t in (0, 1)]
+        self.output.write_text(json.dumps({"generatedAt": "2026-01-01", "clusters": rows, "dandisets": points}))
+        self.failing = set()
+
+    def run_update(self, *flags):
+        embedded = []
+
+        def embed(documents):
+            embedded.extend(documents)
+            return fake_embed(documents)
+
+        def fetch(record):
+            identifier = record["identifier"]
+            return None if identifier in self.failing else copy.deepcopy(self.catalog[identifier])
+
+        argv = ["build_dataset.py", "--output", str(self.output), "--embeddings", str(self.state), *flags]
+        with mock.patch.object(atlas, "get_catalog", lambda limit: [{"identifier": k} for k in self.catalog]), \
+                mock.patch.object(atlas, "fetch_metadata", fetch), mock.patch.object(atlas, "embed", embed), \
+                mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"):
+            atlas.main()
+        payload = json.loads(self.output.read_text())
+        return payload, {d["id"]: (d["x"], d["y"], d["z"], d["cluster"]) for d in payload["dandisets"]}, embedded
+
+    def test_unchanged_text_changes_nothing_and_embeds_nothing(self):
+        before = {d["id"]: (d["x"], d["y"], d["z"], d["cluster"]) for d in json.loads(self.output.read_text())["dandisets"]}
+        _, first, embedded = self.run_update()
+        self.assertEqual(first, before)
+        self.assertEqual(len(embedded), 40)
+        _, second, embedded = self.run_update()
+        self.assertEqual(second, before)
+        self.assertEqual(embedded, [])
+
+    def test_new_dataset_joins_its_neighbors_and_nothing_else_moves(self):
+        _, before, _ = self.run_update()
+        self.catalog["000040"] = dataset("000040", "bnew")
+        payload, after, embedded = self.run_update()
+        self.assertEqual(embedded, ["bnew"])
+        x, _, _, cluster = after.pop("000040")
+        self.assertEqual((x, cluster), (0.9, 1))
+        self.assertEqual(after, before)
+        self.assertEqual([row["count"] for row in payload["clusters"]], [20, 21])
+
+    def test_small_edit_stays_but_rewrite_moves(self):
+        _, before, _ = self.run_update()
+        self.catalog["000001"] = dataset("000001", "a typo fixed")
+        self.catalog["000002"] = dataset("000002", "b now about something else")
+        _, after, embedded = self.run_update()
+        self.assertEqual(len(embedded), 2)
+        self.assertEqual(after["000001"], before["000001"])
+        self.assertEqual(after["000002"][3], 1)
+
+    def test_failed_fetch_keeps_the_previous_entry(self):
+        _, before, _ = self.run_update()
+        with mock.patch.object(atlas, "MAX_FAILED_FRACTION", 0.05):
+            self.failing = {"000003"}
+            _, after, _ = self.run_update()
+        self.assertEqual(after, before)
+
+    def test_outage_or_large_drop_leaves_the_map_untouched(self):
+        self.run_update()
+        published = self.output.read_text()
+        self.failing = {"000001", "000002", "000003"}
+        with self.assertRaises(SystemExit):
+            self.run_update()
+        self.failing = set()
+        for identifier in list(self.catalog)[:5]:
+            del self.catalog[identifier]
+        with self.assertRaises(SystemExit):
+            self.run_update()
+        self.assertEqual(self.output.read_text(), published)
+        self.assertEqual(len(self.run_update("--allow-shrink")[1]), 35)
+
+
+if __name__ == "__main__":
+    unittest.main()

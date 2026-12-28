@@ -1,38 +1,62 @@
 #!/usr/bin/env python3
 """Fetch DANDI metadata, embed it, and write the web artifact.
 
-Modeling pipeline (BERTopic-style):
-    sentence embeddings -> UMAP (2D) -> HDBSCAN -> c-TF-IDF labels
+By default this is an *incremental update*. Datasets that are already on the map keep
+their position and topic; only new or substantially rewritten ones are embedded and
+placed next to their nearest neighbors. UMAP and HDBSCAN amplify tiny numerical
+differences between CPUs into a completely different map, so refitting every night
+would reshuffle the atlas even when no metadata changed.
 
-Clustering and the map layout are derived from the *same* 2D UMAP embedding, so
+Pass --refit to redraw the whole map on purpose (BERTopic-style):
+    sentence embeddings -> UMAP (3D) -> HDBSCAN -> c-TF-IDF labels
+
+Clustering and the map layout are derived from the *same* 3D UMAP embedding, so
 a dataset's color always matches its position on the map.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import colorsys
+import hashlib
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 API = "https://api.dandiarchive.org/api"
 EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 # Documents are title + abstract + metadata, almost always well under this; the cap
 # just bounds encode cost on the few very long descriptions.
 EMBED_MAX_TOKENS = 2048
+METHOD = "Qwen3 embeddings · UMAP (3D) · HDBSCAN · c-TF-IDF"
+# How many embedding-space neighbors vote on the topic of a newly placed dataset.
+PLACE_NEIGHBORS = 10
+# An edited dataset keeps its place unless its embedding moved further than this
+# (cosine similarity), so fixing a typo does not make a point jump across the map.
+MOVE_SIMILARITY = 0.9
+# Abort, leaving the published map untouched, when DANDI looks unhealthy.
+MAX_FAILED_FRACTION = 0.02
+MAX_SHRINK_FRACTION = 0.05
 # Curated, colorblind-friendlier base palette; extended procedurally if more topics appear.
 BASE_COLORS = ["#2c7a66", "#e07a4e", "#6b66a9", "#d6a73c", "#4386a6", "#a75873", "#76a657", "#8b6b4e", "#41a0a0", "#bc5960", "#8c65a4", "#c07a2c"]
 OUTLIER_COLOR = "#9aa4ae"
 STOP = {"data", "dataset", "dandiset", "using", "based", "recording", "recordings", "study", "approach", "technique", "series", "neural", "brain", "mouse", "mice"}
 
 
+SESSION = requests.Session()
+SESSION.headers["User-Agent"] = "dandi-atlas/1.0"
+SESSION.mount("https://", HTTPAdapter(pool_maxsize=12, max_retries=Retry(total=4, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504))))
+
+
 def get_json(url: str) -> dict:
-    response = requests.get(url, timeout=45, headers={"User-Agent": "dandi-atlas/1.0"})
+    response = SESSION.get(url, timeout=45)
     response.raise_for_status()
     return response.json()
 
@@ -50,14 +74,15 @@ def names(items: list | None) -> list[str]:
     return [str(item.get("name", "")).strip() for item in (items or []) if isinstance(item, dict) and item.get("name")]
 
 
-def fetch_metadata(record: dict) -> dict:
+def fetch_metadata(record: dict) -> dict | None:
+    """Return the map record for one Dandiset, or None if DANDI could not serve it."""
     identifier = record["identifier"]
     version = "draft" if record.get("draft_version") else (record.get("most_recent_published_version") or {}).get("version", "draft")
     try:
         meta = get_json(f"{API}/dandisets/{identifier}/versions/{version}/")
     except Exception as exc:
         print(f"warning: DANDI:{identifier}: {exc}")
-        meta = {}
+        return None
     summary = meta.get("assetsSummary") or {}
     contributors = [c for c in (meta.get("contributor") or []) if isinstance(c, dict) and str(c.get("name", "")).strip()]
     authors = [str(c["name"]).strip() for c in contributors if "dcite:Author" in (c.get("roleName") or [])]
@@ -123,35 +148,104 @@ def clean_terms(raw_terms: list[str], limit: int = 5) -> list[str]:
     return terms
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--limit", type=int, help="Fetch only this many records (useful for previews)")
-    parser.add_argument("--output", default="public/data/dandisets.json")
-    args = parser.parse_args()
+def document_hash(document: str) -> str:
+    return hashlib.sha256(document.encode()).hexdigest()[:16]
 
-    # Heavy ML imports are local so `--help` and the fetch stay fast to load.
+
+def load_embeddings(path: Path) -> dict[str, tuple[str, np.ndarray]]:
+    """Read {id: (document hash, unit vector)}; empty if absent or made by another model."""
+    if not path.exists():
+        return {}
+    header, *lines = path.read_text().splitlines()
+    if json.loads(header) != {"model": EMBED_MODEL, "maxTokens": EMBED_MAX_TOKENS}:
+        print("stored embeddings were made with different settings; ignoring them")
+        return {}
+    stored = {}
+    for line in lines:
+        row = json.loads(line)
+        vector = np.frombuffer(base64.b64decode(row["vector"]), dtype="<f2").astype(np.float32)
+        stored[row["id"]] = (row["hash"], vector / np.linalg.norm(vector))
+    return stored
+
+
+def save_embeddings(path: Path, stored: dict[str, tuple[str, np.ndarray]]) -> None:
+    """Write one line per dataset, so git only has to store the lines that changed."""
+    lines = [json.dumps({"model": EMBED_MODEL, "maxTokens": EMBED_MAX_TOKENS})]
+    for identifier, (digest, vector) in sorted(stored.items()):
+        encoded = base64.b64encode(vector.astype("<f2").tobytes()).decode()
+        lines.append(json.dumps({"id": identifier, "hash": digest, "vector": encoded}))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+
+
+def embed(documents: list[str]) -> np.ndarray:
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    print(f"embedding {len(documents)} documents with {EMBED_MODEL}…")
+    # The checkpoint is stored as bfloat16, which is emulated (and many times slower) on
+    # CPUs without native support, including some GitHub runners. float32 is fast everywhere.
+    encoder = SentenceTransformer(EMBED_MODEL, model_kwargs={"dtype": torch.float32})
+    encoder.max_seq_length = EMBED_MAX_TOKENS
+    return encoder.encode(documents, normalize_embeddings=True, show_progress_bar=True)
+
+
+def place(vector: np.ndarray, anchor_vectors: np.ndarray, anchor_points: np.ndarray, anchor_labels: np.ndarray) -> tuple[np.ndarray, int]:
+    """Position one dataset on the existing map from its nearest neighbors.
+
+    The neighbors vote on a topic, weighted by similarity. The position then averages only
+    the closest neighbors *within that topic*, so a point never lands in the empty space
+    between two regions. Unclustered datasets are scattered, so those sit by the closest one.
+    """
+    similarity = anchor_vectors @ vector
+    nearest = np.argsort(-similarity, kind="stable")[:PLACE_NEIGHBORS]
+    votes: dict[int, float] = {}
+    for index in nearest:
+        label = int(anchor_labels[index])
+        votes[label] = votes.get(label, 0.0) + float(similarity[index])
+    winner = max(votes, key=lambda label: votes[label])
+    members = [index for index in nearest if anchor_labels[index] == winner][: 1 if winner == -1 else 3]
+    weights = np.clip(similarity[members], 1e-6, None)
+    return np.average(anchor_points[members], axis=0, weights=weights), winner
+
+
+def update_map(records: list[dict], embeddings: np.ndarray, previous: dict, moved: set[str]) -> list[dict]:
+    """Keep every known dataset where it is, place the rest, and return the topic rows."""
+    old = {item["id"]: item for item in previous["dandisets"]}
+    anchors = [i for i, item in enumerate(records) if item["id"] in old and item["id"] not in moved]
+    if not anchors:
+        raise SystemExit("error: no dataset is on the existing map; run with --refit")
+    anchor_set = set(anchors)
+    for i in anchors:
+        records[i].update({key: old[records[i]["id"]][key] for key in ("x", "y", "z", "cluster")})
+    points = np.array([[records[i][axis] for axis in "xyz"] for i in anchors])
+    labels = np.array([records[i]["cluster"] for i in anchors])
+    for i, item in enumerate(records):
+        if i in anchor_set:
+            continue
+        point, label = place(embeddings[i], embeddings[anchors], points, labels)
+        item.update({axis: round(float(value), 5) for axis, value in zip("xyz", point)})
+        item["cluster"] = label
+        print(f"placed DANDI:{item['id']} in topic {label}: {item['title'][:80]}")
+    counts = {row["id"]: 0 for row in previous["clusters"]}
+    for item in records:
+        counts[item["cluster"]] += 1
+    # Labels, colors and order stay as fitted, so the legend is stable too.
+    return [{**row, "count": counts[row["id"]]} for row in previous["clusters"] if counts[row["id"]]]
+
+
+def fit_map(records: list[dict], documents: list[str], embeddings: np.ndarray) -> list[dict]:
+    """Lay out and cluster every dataset from scratch, and return the topic rows."""
+    # Heavy ML imports are local so an ordinary update never loads them.
     from bertopic import BERTopic
+    from bertopic.backend import BaseEmbedder
     from bertopic.vectorizers import ClassTfidfTransformer
     from hdbscan import HDBSCAN
-    from sentence_transformers import SentenceTransformer
     from sklearn.feature_extraction.text import CountVectorizer
     from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
     from umap import UMAP
 
-    catalog = get_catalog(args.limit)
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        futures = [pool.submit(fetch_metadata, record) for record in catalog]
-        records = [future.result() for future in as_completed(futures)]
-    records = [record for record in records if record["files"] > 0]
-    records.sort(key=lambda item: item["id"])
-    documents = [item.pop("document") for item in records]
-
-    print(f"embedding {len(documents)} documents with {EMBED_MODEL}…")
-    encoder = SentenceTransformer(EMBED_MODEL)
-    encoder.max_seq_length = EMBED_MAX_TOKENS
-    embeddings = encoder.encode(documents, normalize_embeddings=True, show_progress_bar=True)
-
-    # A single 2D UMAP drives BOTH the map layout and the clustering, so colors and
+    # A single 3D UMAP drives BOTH the map layout and the clustering, so colors and
     # positions can never disagree. HDBSCAN then finds natural, uneven topic regions
     # and flags genuine outliers (label -1) instead of forcing a mega-cluster.
     n = len(records)
@@ -163,7 +257,7 @@ def main() -> None:
     hdbscan_model = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=1, metric="euclidean", cluster_selection_method="eom", prediction_data=True)
     vectorizer_model = CountVectorizer(stop_words=list(ENGLISH_STOP_WORDS | STOP), ngram_range=(1, 2), min_df=2 if n > 50 else 1)
     topic_model = BERTopic(
-        embedding_model=encoder,
+        embedding_model=BaseEmbedder(),
         umap_model=umap_model,
         hdbscan_model=hdbscan_model,
         vectorizer_model=vectorizer_model,
@@ -195,12 +289,70 @@ def main() -> None:
 
     for item, point, tid in zip(records, points, labels):
         item.update({"x": round(float(point[0]), 5), "y": round(float(point[1]), 5), "z": round(float(point[2]), 5), "cluster": int(tid)})
+    return cluster_rows
 
-    payload = {"generatedAt": datetime.now(timezone.utc).isoformat(), "total": len(records), "method": "Qwen3 embeddings · UMAP (3D) · HDBSCAN · c-TF-IDF", "clusters": cluster_rows, "dandisets": records}
-    output = Path(args.output)
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--limit", type=int, help="Fetch only this many records (useful for previews)")
+    parser.add_argument("--output", default="public/data/dandisets.json")
+    parser.add_argument("--embeddings", default="state/embeddings.jsonl", help="Stored embeddings, reused for unchanged text")
+    parser.add_argument("--refit", action="store_true", help="Redraw the whole map: every position, topic and color may change")
+    parser.add_argument("--allow-shrink", action="store_true", help="Accept a large drop in the number of datasets")
+    args = parser.parse_args()
+
+    output, embeddings_path = Path(args.output), Path(args.embeddings)
+    previous = json.loads(output.read_text()) if output.exists() else None
+    old = {item["id"]: item for item in previous["dandisets"]} if previous else {}
+    refit = args.refit or previous is None
+
+    catalog = get_catalog(args.limit)
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        fetched = list(pool.map(fetch_metadata, catalog))
+    failed = [record["identifier"] for record, result in zip(catalog, fetched) if result is None]
+    if len(failed) > MAX_FAILED_FRACTION * len(catalog):
+        raise SystemExit(f"error: metadata failed for {len(failed)} of {len(catalog)} Dandisets; keeping the published map")
+    records = [record for record in fetched if record and record["files"] > 0]
+
+    stored = load_embeddings(embeddings_path)
+    documents = {item["id"]: item.pop("document") for item in records}
+    hashes = {identifier: document_hash(document) for identifier, document in documents.items()}
+    # A dataset DANDI could not serve today keeps yesterday's entry (or waits, if it is new).
+    # A refit needs its text, so there it is left out until the next update.
+    if not refit:
+        for identifier in failed:
+            if identifier in old and identifier in stored:
+                records.append(dict(old[identifier]))
+                hashes[identifier] = stored[identifier][0]
+    records.sort(key=lambda item: item["id"])
+
+    if previous and not args.limit and not args.allow_shrink and len(records) < (1 - MAX_SHRINK_FRACTION) * len(old):
+        raise SystemExit(f"error: only {len(records)} datasets, down from {len(old)}; pass --allow-shrink if this is expected")
+
+    stale = [item["id"] for item in records if item["id"] not in stored or stored[item["id"]][0] != hashes[item["id"]]]
+    moved = set()
+    if stale:
+        for identifier, vector in zip(stale, embed([documents[identifier] for identifier in stale])):
+            if identifier in stored and float(stored[identifier][1] @ vector) < MOVE_SIMILARITY:
+                moved.add(identifier)
+            stored[identifier] = (hashes[identifier], vector)
+    embeddings = np.stack([stored[item["id"]][1] for item in records])
+
+    now = datetime.now(timezone.utc).isoformat()
+    if refit:
+        cluster_rows = fit_map(records, [documents[item["id"]] for item in records], embeddings)
+        fitted_at = now
+    else:
+        cluster_rows = update_map(records, embeddings, previous, moved)
+        fitted_at = previous.get("fittedAt") or previous["generatedAt"]
+
+    payload = {"generatedAt": now, "fittedAt": fitted_at, "total": len(records), "method": METHOD, "clusters": cluster_rows, "dandisets": records}
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
-    print(f"wrote {len(records)} records across {len(topic_ids)} topics ({outliers} unclustered) to {output}")
+    if not args.limit:
+        save_embeddings(embeddings_path, {item["id"]: stored[item["id"]] for item in records})
+    added = sum(item["id"] not in old for item in records)
+    print(f"{'refitted' if refit else 'updated'} {len(records)} datasets ({len(stale)} embedded, {added} new, {len(moved)} moved, {len(failed)} fetch failures) in {output}")
 
 
 if __name__ == "__main__":

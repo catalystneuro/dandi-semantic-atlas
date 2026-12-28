@@ -1,6 +1,6 @@
 # DANDI Semantic Atlas
 
-An interactive semantic map for discovering datasets in the [DANDI Archive](https://dandiarchive.org). Titles, descriptions, keywords, anatomy, species, approaches, techniques, and measured variables are embedded with a sentence-transformer (Qwen3-Embedding-0.6B), projected to 2D with UMAP, and grouped into topic regions with HDBSCAN. Cluster labels come from c-TF-IDF over each region's documents.
+An interactive semantic map for discovering datasets in the [DANDI Archive](https://dandiarchive.org). Titles, descriptions, keywords, anatomy, species, approaches, techniques, and measured variables are embedded with a sentence-transformer (Qwen3-Embedding-0.6B), projected to 3D with UMAP, and grouped into topic regions with HDBSCAN. Cluster labels come from c-TF-IDF over each region's documents.
 
 **Live site:** [catalystneuro.github.io/dandi-semantic-atlas](https://catalystneuro.github.io/dandi-semantic-atlas/)
 
@@ -20,4 +20,20 @@ python -m pip install -r requirements.txt
 python scripts/build_dataset.py
 ```
 
-Pass `--limit 150` for a faster local preview. The GitHub workflow in `.github/workflows/update-dandisets.yml` rebuilds and commits the complete archive map every night at 05:17 UTC, and can also be run manually.
+The GitHub workflow in `.github/workflows/update-dandisets.yml` does this every night at 05:17 UTC and commits the result.
+
+### Updating and redrawing the map
+
+An ordinary update keeps the map stable. Datasets that are already on the map keep their position and topic. New datasets are embedded and placed next to their nearest neighbors, as are existing ones whose text has changed substantially. Embeddings are stored in `state/embeddings.jsonl`, so unchanged text is never embedded twice.
+
+As the archive grows, the original topics will describe it less well. To redraw the whole map, run the "Update DANDI atlas" workflow by hand with **refit** checked, or run:
+
+```bash
+python scripts/build_dataset.py --refit
+```
+
+A redraw can change every position, topic, and color.
+
+An update stops without changing the map if metadata requests fail for more than 2% of Dandisets, or if the number of datasets falls by more than 5%. Pass `--allow-shrink` if the drop is expected.
+
+For a faster local preview, use `--limit 150 --refit --output preview.json`.
