@@ -41,6 +41,10 @@ PLACE_NEIGHBORS = 10
 # An edited dataset keeps its place unless its embedding moved further than this
 # (cosine similarity), so fixing a typo does not make a point jump across the map.
 MOVE_SIMILARITY = 0.9
+# How many similar datasets to list for each one. A candidate this close to one already
+# listed is skipped, so that a series ("behavior 16C", "18C", ...) takes a single place.
+SIMILAR_COUNT = 6
+SAME_SERIES_SIMILARITY = 0.9
 # Abort, leaving the published map untouched, when DANDI looks unhealthy.
 MAX_FAILED_FRACTION = 0.02
 MAX_SHRINK_FRACTION = 0.05
@@ -209,6 +213,19 @@ def place(vector: np.ndarray, anchor_vectors: np.ndarray, anchor_points: np.ndar
     return np.average(anchor_points[members], axis=0, weights=weights), winner
 
 
+def add_similar(records: list[dict], embeddings: np.ndarray) -> None:
+    """List each dataset's nearest neighbors, using the full embeddings instead of the 3D map."""
+    similarity = embeddings @ embeddings.T
+    for i, item in enumerate(records):
+        picked: list[int] = []
+        for j in np.argsort(-similarity[i], kind="stable"):
+            if j != i and all(similarity[j, k] < SAME_SERIES_SIMILARITY for k in picked):
+                picked.append(int(j))
+                if len(picked) == SIMILAR_COUNT:
+                    break
+        item["similar"] = [records[j]["id"] for j in picked]
+
+
 def update_map(records: list[dict], embeddings: np.ndarray, previous: dict, moved: set[str]) -> list[dict]:
     """Keep every known dataset where it is, place the rest, and return the topic rows."""
     old = {item["id"]: item for item in previous["dandisets"]}
@@ -346,6 +363,7 @@ def main() -> None:
         cluster_rows = update_map(records, embeddings, previous, moved)
         fitted_at = previous.get("fittedAt") or previous["generatedAt"]
 
+    add_similar(records, embeddings)
     payload = {"generatedAt": now, "fittedAt": fitted_at, "total": len(records), "method": METHOD, "clusters": cluster_rows, "dandisets": records}
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")

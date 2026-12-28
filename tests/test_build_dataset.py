@@ -86,6 +86,23 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(after["000001"], before["000001"])
         self.assertEqual(after["000002"][3], 1)
 
+    def test_similar_lists_the_nearest_and_one_per_series(self):
+        records = [{"id": name} for name in ("query", "near", "series1", "series2", "far")]
+        angles = np.radians([0, 30, -40, -42, 80])
+        with mock.patch.object(atlas, "SIMILAR_COUNT", 3):
+            atlas.add_similar(records, np.stack([np.cos(angles), np.sin(angles)], axis=1))
+        self.assertEqual(records[0]["similar"], ["near", "series1", "far"])
+
+    def test_similar_only_names_datasets_on_the_map(self):
+        with mock.patch.object(atlas, "SAME_SERIES_SIMILARITY", 1.1):
+            self.run_update()
+            del self.catalog["000001"]
+            payload, _, _ = self.run_update()
+        ids = {d["id"] for d in payload["dandisets"]}
+        for item in payload["dandisets"]:
+            self.assertEqual(len(item["similar"]), 6)
+            self.assertLessEqual(set(item["similar"]), ids - {item["id"]})
+
     def test_failed_fetch_keeps_the_previous_entry(self):
         _, before, _ = self.run_update()
         with mock.patch.object(atlas, "MAX_FAILED_FRACTION", 0.05):

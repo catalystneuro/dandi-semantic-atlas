@@ -8,6 +8,7 @@ type Dandiset = {
   cluster: number; authors: string[]; keywords: string[]; species: string[]; approaches: string[];
   techniques: string[]; bytes: number; files: number; subjects: number;
   modified: string; url: string;
+  similar?: string[]; // nearest first; missing in data made before this was added
 };
 
 type Cluster = { id: number; label: string; count: number; color: string; terms: string[] };
@@ -154,24 +155,42 @@ export default function Home() {
   const [suggesting, setSuggesting] = useState(false);
   const [view, setView] = useState<View>(DEFAULT_VIEW);
   const searchRef = useRef<HTMLInputElement>(null);
+  const detailsRef = useRef<HTMLElement>(null);
   const [selected, setSelected] = useState<Dandiset | null>(null);
   const [colorMode, setColorMode] = useState<ColorMode>("topic");
   // Groups switched off in the legend. Everything is shown at first and after changing the color mode.
   const [hiddenKeys, setHiddenKeys] = useState<Set<string>>(new Set());
   const [showAbout, setShowAbout] = useState(false);
 
+  /** Show what the address asks for: ?q=<search>&dandiset=<id>&color=species */
+  const restoreFromAddress = (d: ArchiveData) => {
+    const params = new URLSearchParams(window.location.search);
+    const linked = d.dandisets.find((item) => item.id === params.get("dandiset")?.trim()) ?? null;
+    setQuery(params.get("q") ?? "");
+    setColorMode(params.get("color") === "species" ? "species" : "topic");
+    setHiddenKeys(new Set());
+    setSelected(linked);
+    if (linked) setView(viewFacing(linked));
+  };
+
   useEffect(() => {
     const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
     fetch(`${basePath}/data/dandisets.json`).then((r) => r.json()).then((d: ArchiveData) => {
-      // Restore a shared link: ?q=<search>&dandiset=<id>&color=species
-      const params = new URLSearchParams(window.location.search);
-      const linked = d.dandisets.find((item) => item.id === params.get("dandiset")?.trim());
-      setQuery(params.get("q") ?? "");
-      if (params.get("color") === "species") setColorMode("species");
-      if (linked) { setSelected(linked); setView(viewFacing(linked)); }
+      restoreFromAddress(d);
       setData(d);
     });
   }, []);
+
+  // The Back button returns to the dataset a similar one was opened from.
+  useEffect(() => {
+    if (!data) return;
+    const onBack = () => restoreFromAddress(data);
+    window.addEventListener("popstate", onBack);
+    return () => window.removeEventListener("popstate", onBack);
+  }, [data]);
+
+  // A new dataset is read from the top, however far down the last one was scrolled.
+  useEffect(() => { detailsRef.current?.scrollTo(0, 0); }, [selected]);
 
   // Keep the address bar in step, so the current view can always be shared by copying it.
   useEffect(() => {
@@ -199,11 +218,11 @@ export default function Home() {
   const index = useMemo(() => buildIndex(data?.dandisets ?? []), [data]);
   const ranked = useMemo(() => search(index, query), [index, query]);
   const matching = useMemo(() => (ranked ? new Set(ranked) : null), [ranked]);
+  const byId = useMemo(() => new Map(data?.dandisets.map((d) => [d.id, d])), [data]);
   const suggestions = useMemo(() => {
-    if (!data || !ranked || query.trim().length < 2) return [];
-    const byId = new Map(data.dandisets.map((d) => [d.id, d]));
+    if (!ranked || query.trim().length < 2) return [];
     return ranked.slice(0, 5).map((id) => byId.get(id)!);
-  }, [data, ranked, query]);
+  }, [byId, ranked, query]);
 
   // The legend/coloring groups: topic regions straight from the data, or species derived on the fly.
   const primarySpecies = (d: Dandiset) => (d.species[0] || "Unspecified").trim();
@@ -231,10 +250,18 @@ export default function Home() {
 
   const toggleGroup = (key: string) => setHiddenKeys((old) => { const next = new Set(old); if (!next.delete(key)) next.add(key); return next; });
   // Clearing the search brings the neighbors of the chosen dataset back into view.
-  const pickSuggestion = (d: Dandiset) => {
+  const showDataset = (d: Dandiset) => {
     setSelected(d); setView(viewFacing(d)); setQuery(""); setSuggesting(false);
     setHiddenKeys((old) => { const next = new Set(old); next.delete(keyOf(d)); return next; });
   };
+  const openSimilar = (d: Dandiset) => {
+    // Leave the current address in the history; the new one replaces this copy of it.
+    window.history.pushState(null, "", window.location.href);
+    showDataset(d);
+    detailsRef.current?.focus({ preventScroll: true }); // the clicked button is about to go away
+  };
+  const clusterOf = new Map(data.clusters.map((c) => [c.id, c]));
+  const similar = (selected?.similar ?? []).flatMap((id) => byId.get(id) ?? []);
   const selectedCluster = selected ? data.clusters.find((c) => c.id === selected.cluster) : null;
 
   return <main className="app-shell">
@@ -249,7 +276,7 @@ export default function Home() {
         <label htmlFor="search">Search titles, abstracts, authors, species, or methods</label>
         <div className="search"><span>⌕</span><input id="search" ref={searchRef} value={query} autoComplete="off" onFocus={() => setSuggesting(true)} onChange={(e) => { setQuery(e.target.value); setSuggesting(true); }} onKeyDown={(e) => { if (e.key === "Enter") setSuggesting(false); }} placeholder="Try “hippocampus”, “zebrafish”, or “calcium imaging”" />
           {query ? <button className="clear-search" onClick={() => { setQuery(""); searchRef.current?.focus(); }} aria-label="Clear search">×</button> : <kbd>/</kbd>}</div>
-        {suggesting && suggestions.length > 0 && <div className="suggestions" onMouseDown={(e) => e.preventDefault()}>{suggestions.map((d) => <button key={d.id} onClick={() => pickSuggestion(d)}><span>{d.title}</span><small>DANDI:{d.id}</small></button>)}</div>}
+        {suggesting && suggestions.length > 0 && <div className="suggestions" onMouseDown={(e) => e.preventDefault()}>{suggestions.map((d) => <button key={d.id} onClick={() => showDataset(d)}><span>{d.title}</span><small>DANDI:{d.id}</small></button>)}</div>}
       </div>
     </section>
     <section className="workspace">
@@ -263,7 +290,7 @@ export default function Home() {
         <div className="method-note"><b>How to read it</b><p>Distance suggests semantic similarity. Colors show {colorMode === "species" ? "the primary species of each dataset" : "machine-found topic regions"}.</p></div>
       </aside>
       <MapCanvas data={data} groups={groups} keyOf={keyOf} activeKeys={activeKeys} matching={matching} selected={selected} onSelect={setSelected} view={view} setView={setView} />
-      <aside className={selected ? "details open" : "details"}>
+      <aside className={selected ? "details open" : "details"} ref={detailsRef} tabIndex={-1} aria-label="Dataset details">
         {selected ? <>
           <button className="close" onClick={() => setSelected(null)} aria-label="Close details">×</button>
           <p className="dandi-id">DANDI:{selected.id}</p><h2>{selected.title}</h2>
@@ -276,6 +303,8 @@ export default function Home() {
           {selected.techniques.length > 0 && <div className="meta"><span>Techniques</span><p>{selected.techniques.slice(0, 4).join(", ")}</p></div>}
           <div className="tags">{selected.keywords.slice(0, 6).map((k) => <span key={k}>{k}</span>)}</div>
           <a className="open-dandi" href={selected.url} target="_blank" rel="noreferrer">Open on DANDI <span>↗</span></a>
+          {similar.length > 0 && <section className="similar" aria-labelledby="similar-title"><h3 id="similar-title">Similar datasets</h3>
+            <ul>{similar.map((d) => <li key={d.id}><button onClick={() => openSimilar(d)}><i style={{ background: clusterOf.get(d.cluster)?.color }} /><span><b>{d.title}</b><small>DANDI:{d.id}{d.species[0] ? ` · ${d.species[0].split(" - ").pop()}` : ""}</small></span></button></li>)}</ul></section>}
         </> : <div className="empty-detail"><span>◎</span><b>Select a point</b><p>Click any dataset on the map to read its abstract and metadata.</p></div>}
       </aside>
     </section>
