@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
-const base = new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://dandi-atlas.ben-dichter.chatgpt.site/");
+const base = new URL("https://catalystneuro.github.io/dandi-semantic-atlas/");
 const title = "DANDI Semantic Atlas";
 const description = "An interactive semantic map of datasets in the DANDI Archive.";
 
