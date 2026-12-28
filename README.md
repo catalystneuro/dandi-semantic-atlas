@@ -17,6 +17,13 @@ npm install
 npm run dev
 ```
 
+Run the checks that every pull request must pass:
+
+```bash
+npm run lint && npm run typecheck && npm test && npm run build:pages
+python -m unittest discover tests
+```
+
 To refresh the map data:
 
 ```bash
@@ -41,3 +48,7 @@ A redraw can change every position, topic, and color.
 An update stops without changing the map if metadata requests fail for more than 2% of Dandisets, or if the number of datasets falls by more than 5%. Pass `--allow-shrink` if the drop is expected.
 
 For a faster local preview, use `--limit 150 --refit --output preview.json`.
+
+## License
+
+[MIT](LICENSE)

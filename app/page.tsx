@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildIndex, search } from "./search";
 
 type Dandiset = {
@@ -78,11 +78,11 @@ function MapCanvas({ data, groups, keyOf, activeKeys, matching, selected, onSele
     return { x: Math.max(max.x, Math.abs(p.x)), y: Math.max(max.y, Math.abs(p.y)) };
   }, { x: .01, y: .01 }), [data]);
 
-  const pointAt = (d: Dandiset, w: number, h: number) => {
+  const pointAt = useCallback((d: Dandiset, w: number, h: number) => {
     const p = project(d, view);
     const size = Math.min(Math.min(w, h) * .82, (w / 2 - 14) / reach.x, (h / 2 - 14) / reach.y) * view.zoom;
     return { x: w / 2 + p.x * size, y: h / 2 + p.y * size, depth: p.depth, scale: Math.max(.72, Math.min(1.28, p.perspective * 1.7)) };
-  };
+  }, [view, reach]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -117,7 +117,7 @@ function MapCanvas({ data, groups, keyOf, activeKeys, matching, selected, onSele
     draw();
     const observer = new ResizeObserver(draw); observer.observe(frame);
     return () => observer.disconnect();
-  }, [visible, colorMap, keyOf, selected, hovered, view, reach]);
+  }, [visible, colorMap, keyOf, selected, hovered, pointAt]);
 
   const findPoint = (clientX: number, clientY: number) => {
     const rect = canvasRef.current!.getBoundingClientRect();
@@ -156,7 +156,8 @@ export default function Home() {
   const searchRef = useRef<HTMLInputElement>(null);
   const [selected, setSelected] = useState<Dandiset | null>(null);
   const [colorMode, setColorMode] = useState<ColorMode>("topic");
-  const [activeKeys, setActiveKeys] = useState<Set<string>>(new Set());
+  // Groups switched off in the legend. Everything is shown at first and after changing the color mode.
+  const [hiddenKeys, setHiddenKeys] = useState<Set<string>>(new Set());
   const [showAbout, setShowAbout] = useState(false);
 
   useEffect(() => {
@@ -223,16 +224,16 @@ export default function Home() {
     return { groups, keyOf: (d: Dandiset) => String(d.cluster) };
   }, [data, colorMode]);
 
-  // Whenever the groups change (data load or mode switch), show all of them.
-  useEffect(() => { setActiveKeys(new Set(groups.map((g) => g.key))); }, [groups]);
+  const activeKeys = useMemo(() => new Set(groups.map((g) => g.key).filter((key) => !hiddenKeys.has(key))), [groups, hiddenKeys]);
+  const changeColorMode = (mode: ColorMode) => { if (mode !== colorMode) { setColorMode(mode); setHiddenKeys(new Set()); } };
 
   if (!data) return <main className="loading"><span className="mark">d</span><p>Charting the archive…</p></main>;
 
-  const toggleGroup = (key: string) => setActiveKeys((old) => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); return next; });
+  const toggleGroup = (key: string) => setHiddenKeys((old) => { const next = new Set(old); if (!next.delete(key)) next.add(key); return next; });
   // Clearing the search brings the neighbors of the chosen dataset back into view.
   const pickSuggestion = (d: Dandiset) => {
     setSelected(d); setView(viewFacing(d)); setQuery(""); setSuggesting(false);
-    setActiveKeys((old) => new Set(old).add(keyOf(d)));
+    setHiddenKeys((old) => { const next = new Set(old); next.delete(keyOf(d)); return next; });
   };
   const selectedCluster = selected ? data.clusters.find((c) => c.id === selected.cluster) : null;
 
@@ -254,10 +255,10 @@ export default function Home() {
     <section className="workspace">
       <aside className="clusters">
         <div className="color-mode" role="group" aria-label="Color points by">
-          <button className={colorMode === "topic" ? "active" : ""} onClick={() => setColorMode("topic")}>Topic</button>
-          <button className={colorMode === "species" ? "active" : ""} onClick={() => setColorMode("species")}>Species</button>
+          <button className={colorMode === "topic" ? "active" : ""} onClick={() => changeColorMode("topic")}>Topic</button>
+          <button className={colorMode === "species" ? "active" : ""} onClick={() => changeColorMode("species")}>Species</button>
         </div>
-        <div className="aside-title"><span>{colorMode === "species" ? "Species" : "Topic regions"}</span><button onClick={() => setActiveKeys(activeKeys.size === groups.length ? new Set() : new Set(groups.map((g) => g.key)))}>{activeKeys.size === groups.length ? "Clear" : "All"}</button></div>
+        <div className="aside-title"><span>{colorMode === "species" ? "Species" : "Topic regions"}</span><button onClick={() => setHiddenKeys(activeKeys.size === groups.length ? new Set(groups.map((g) => g.key)) : new Set())}>{activeKeys.size === groups.length ? "Clear" : "All"}</button></div>
         <div className="cluster-list">{groups.map((g) => <button key={g.key} className={activeKeys.has(g.key) ? "cluster active" : "cluster"} onClick={() => toggleGroup(g.key)}><span className="dot" style={{ background: g.color }} /><span><b>{g.label}</b><small>{g.count} datasets{g.terms.length ? ` · ${g.terms.slice(0, 3).join(", ")}` : ""}</small></span></button>)}</div>
         <div className="method-note"><b>How to read it</b><p>Distance suggests semantic similarity. Colors show {colorMode === "species" ? "the primary species of each dataset" : "machine-found topic regions"}.</p></div>
       </aside>
