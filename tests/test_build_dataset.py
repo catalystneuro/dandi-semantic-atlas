@@ -114,9 +114,19 @@ class UpdateTest(unittest.TestCase):
     def test_similar_lists_the_nearest_and_one_per_series(self):
         records = [{"id": name} for name in ("query", "near", "series1", "series2", "far")]
         angles = np.radians([0, 30, -40, -42, 80])
-        with mock.patch.object(atlas, "SIMILAR_COUNT", 3):
-            atlas.add_similar(records, np.stack([np.cos(angles), np.sin(angles)], axis=1))
+        vectors = np.stack([np.cos(angles), np.sin(angles)], axis=1)
+        with mock.patch.object(atlas, "SIMILAR_COUNT", 3), mock.patch.object(atlas, "centered", lambda v: v):
+            atlas.add_similar(records, vectors, {item["id"]: v for item, v in zip(records, vectors)})
         self.assertEqual(records[0]["similar"], ["near", "series1", "far"])
+
+    def test_similar_uses_both_models_and_copes_with_a_missing_search_vector(self):
+        records = [{"id": name} for name in "abcd"]
+        vectors = np.eye(4)[[0, 1, 2, 3]] + 0.1
+        search = {"a": np.array([1.0, 0, 0]), "b": np.array([0, 1.0, 0]), "c": np.array([0.9, 0.1, 0])}
+        with mock.patch.object(atlas, "SIMILAR_COUNT", 3):
+            atlas.add_similar(records, vectors / np.linalg.norm(vectors, axis=1, keepdims=True), search)
+        self.assertEqual(records[0]["similar"][0], "c")
+        self.assertEqual(sorted(records[3]["similar"]), ["a", "b", "c"])
 
     def test_similar_only_names_datasets_on_the_map(self):
         with mock.patch.object(atlas, "SAME_SERIES_SIMILARITY", 1.1):

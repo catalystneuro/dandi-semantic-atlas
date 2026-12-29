@@ -243,8 +243,8 @@ def embed(documents: list[str], model: str = EMBED_MODEL, max_tokens: int = EMBE
     return encoder.encode(documents, normalize_embeddings=True, show_progress_bar=True)
 
 
-def update_search(path: Path, documents: dict[str, str], hashes: dict[str, str]) -> None:
-    """Write the vectors for search by meaning, embedding only new or changed text.
+def update_search(path: Path, documents: dict[str, str], hashes: dict[str, str], save: bool = True) -> dict[str, np.ndarray]:
+    """Write and return the vectors for search by meaning, embedding only new or changed text.
 
     `hashes` names every dataset on the map. One that DANDI could not serve today has no
     document, so it keeps the vector it had.
@@ -259,10 +259,21 @@ def update_search(path: Path, documents: dict[str, str], hashes: dict[str, str])
             # One byte per number is precise enough here. Only the direction of a vector matters.
             small = np.round(vector / np.abs(vector).max() * 127).astype(np.int8)
             rows[identifier] = {"id": identifier, "hash": hashes[identifier], "vector": base64.b64encode(small.tobytes()).decode()}
+    rows = {identifier: rows[identifier] for identifier in sorted(hashes) if identifier in rows}
+    vectors = {identifier: np.frombuffer(base64.b64decode(row["vector"]), dtype=np.int8).astype(np.float32) for identifier, row in rows.items()}
+    if not save:
+        return vectors
     # One line per dataset, so git only has to store the lines that changed.
-    lines = ",\n".join(json.dumps(rows[identifier]) for identifier in sorted(hashes) if identifier in rows)
+    lines = ",\n".join(json.dumps(row) for row in rows.values())
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'{json.dumps(SEARCH_MODEL)[:-1]}, "datasets": [\n{lines}\n]}}\n')
+    return vectors
+
+
+def centered(vectors: np.ndarray) -> np.ndarray:
+    """Unit vectors without the part that all datasets share, which says nothing about how they differ."""
+    vectors = vectors - vectors.mean(axis=0)
+    return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
 
 
 def place(vector: np.ndarray, anchor_vectors: np.ndarray, anchor_points: np.ndarray, anchor_labels: np.ndarray) -> tuple[np.ndarray, int]:
@@ -284,12 +295,22 @@ def place(vector: np.ndarray, anchor_vectors: np.ndarray, anchor_points: np.ndar
     return np.average(anchor_points[members], axis=0, weights=weights), winner
 
 
-def add_similar(records: list[dict], embeddings: np.ndarray) -> None:
-    """List each dataset's nearest neighbors, using the full embeddings instead of the 3D map."""
+def add_similar(records: list[dict], embeddings: np.ndarray, search_vectors: dict[str, np.ndarray]) -> None:
+    """List each dataset's nearest neighbors, using the full embeddings instead of the 3D map.
+
+    The map and search models make different mistakes, so the average of both similarities ranks
+    better than either one. The map model alone decides what counts as the same series.
+    """
     similarity = embeddings @ embeddings.T
+    known = [i for i, item in enumerate(records) if item["id"] in search_vectors]
+    ranking = centered(embeddings)
+    ranking = ranking @ ranking.T
+    # A dataset without a search vector keeps the similarity of the map model.
+    search = centered(np.stack([search_vectors[records[i]["id"]] for i in known]))
+    ranking[np.ix_(known, known)] = (ranking[np.ix_(known, known)] + search @ search.T) / 2
     for i, item in enumerate(records):
         picked: list[int] = []
-        for j in np.argsort(-similarity[i], kind="stable"):
+        for j in np.argsort(-ranking[i], kind="stable"):
             if j != i and all(similarity[j, k] < SAME_SERIES_SIMILARITY for k in picked):
                 picked.append(int(j))
                 if len(picked) == SIMILAR_COUNT:
@@ -437,13 +458,13 @@ def main() -> None:
         fitted_at = previous.get("fittedAt") or previous["generatedAt"]
 
     cluster_rows = name_topics(cluster_rows, fitted_at)
-    add_similar(records, embeddings)
+    search_vectors = update_search(Path(args.search), documents, {item["id"]: hashes[item["id"]] for item in records}, save=not args.limit)
+    add_similar(records, embeddings, search_vectors)
     payload = {"generatedAt": now, "fittedAt": fitted_at, "total": len(records), "method": METHOD, "clusters": cluster_rows, "dandisets": records}
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
     if not args.limit:
         save_embeddings(embeddings_path, {item["id"]: stored[item["id"]] for item in records})
-        update_search(Path(args.search), documents, {item["id"]: hashes[item["id"]] for item in records})
     added = sum(item["id"] not in old for item in records)
     print(f"{'refitted' if refit else 'updated'} {len(records)} datasets ({len(stale)} embedded, {added} new, {len(moved)} moved, {len(failed)} fetch failures) in {output}")
 
