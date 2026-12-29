@@ -286,7 +286,7 @@ export default function Home() {
           <button className={colorMode === "species" ? "active" : ""} onClick={() => changeColorMode("species")}>Species</button>
         </div>
         <div className="aside-title"><span>{colorMode === "species" ? "Species" : "Topic regions"}</span><button onClick={() => setHiddenKeys(activeKeys.size === groups.length ? new Set(groups.map((g) => g.key)) : new Set())}>{activeKeys.size === groups.length ? "Clear" : "All"}</button></div>
-        <div className="cluster-list">{groups.map((g) => <button key={g.key} className={activeKeys.has(g.key) ? "cluster active" : "cluster"} onClick={() => toggleGroup(g.key)}><span className="dot" style={{ background: g.color }} /><span><b>{g.label}</b><small>{g.count} datasets{g.terms.length ? ` · ${g.terms.slice(0, 3).join(", ")}` : ""}</small></span></button>)}</div>
+        <div className="cluster-list">{groups.map((g) => <button key={g.key} title={g.terms.length ? `Frequent terms: ${g.terms.join(", ")}` : undefined} className={activeKeys.has(g.key) ? "cluster active" : "cluster"} onClick={() => toggleGroup(g.key)}><span className="dot" style={{ background: g.color }} /><span><b>{g.label}</b><small>{g.count} {g.count === 1 ? "dataset" : "datasets"}</small></span></button>)}</div>
         <div className="method-note"><b>How to read it</b><p>Distance suggests semantic similarity. Colors show {colorMode === "species" ? "the primary species of each dataset" : "machine-found topic regions"}.</p></div>
       </aside>
       <MapCanvas data={data} groups={groups} keyOf={keyOf} activeKeys={activeKeys} matching={matching} selected={selected} onSelect={setSelected} view={view} setView={setView} />

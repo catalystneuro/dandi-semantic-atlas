@@ -1,0 +1,18 @@
+# Upload tests that are left off the map. One Dandiset per line; delete a line to show it again.
+000027  # Test dataset for testing dandi-cli.
+000029  # Test dataset for development purposes..,...
+000068  # Testing
+000144  # croat-test
+000150  # test_release_openscope
+000299  # Stephen Test Set
+000411  # test
+000470  # Test
+000529  # Test 2
+000544  # Test Dataset
+000545  # Test set
+000984  # eis data
+001022  # testing upload
+001085  # test
+001556  # Practice
+001947  # cudmore-dataset-1
+001951  # Test1
