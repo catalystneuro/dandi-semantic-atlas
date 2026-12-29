@@ -33,6 +33,8 @@ class UpdateTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.output = Path(folder.name) / "map.json"
         self.state = Path(folder.name) / "embeddings.jsonl"
+        self.search = Path(folder.name) / "search.json"
+        self.search_embedded = []
         self.catalog = {f"{i:06d}": dataset(f"{i:06d}", ("a" if i < 20 else "b") + "x" * (i % 5)) for i in range(40)}
         points = [{"id": k, "x": 0.1 if i < 20 else 0.9, "y": i / 40, "z": 0.5, "cluster": int(i >= 20)} for i, k in enumerate(self.catalog)]
         rows = [{"id": t, "label": f"T{t}", "count": 20, "color": "#000000", "terms": []} for t in (0, 1)]
@@ -49,15 +51,15 @@ class UpdateTest(unittest.TestCase):
     def run_update(self, *flags):
         embedded = []
 
-        def embed(documents):
-            embedded.extend(documents)
+        def embed(documents, model=atlas.EMBED_MODEL, *_):
+            (embedded if model == atlas.EMBED_MODEL else self.search_embedded).extend(documents)
             return fake_embed(documents)
 
         def fetch(record):
             identifier = record["identifier"]
             return None if identifier in self.failing else copy.deepcopy(self.catalog[identifier])
 
-        argv = ["build_dataset.py", "--output", str(self.output), "--embeddings", str(self.state), *flags]
+        argv = ["build_dataset.py", "--output", str(self.output), "--embeddings", str(self.state), "--search", str(self.search), *flags]
         with mock.patch.object(atlas, "get_catalog", lambda limit: [{"identifier": k} for k in self.catalog]), \
                 mock.patch.object(atlas, "fetch_metadata", fetch), mock.patch.object(atlas, "embed", embed), \
                 mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"):
@@ -132,6 +134,27 @@ class UpdateTest(unittest.TestCase):
             self.failing = {"000003"}
             _, after, _ = self.run_update()
         self.assertEqual(after, before)
+
+    def test_search_vectors_follow_the_map(self):
+        self.run_update()
+        first = json.loads(self.search.read_text())
+        self.assertEqual([row["id"] for row in first["datasets"]], sorted(self.catalog))
+        self.search_embedded.clear()
+        del self.catalog["000005"]
+        self.catalog["000001"] = dataset("000001", "a typo fixed")
+        self.failing = {"000002"}
+        with mock.patch.object(atlas, "MAX_FAILED_FRACTION", 0.05):
+            self.run_update()
+        self.assertEqual(self.search_embedded, ["a typo fixed"])
+        second = json.loads(self.search.read_text())
+        self.assertEqual([row["id"] for row in second["datasets"]], sorted(self.catalog))
+        changed = [new["id"] for new in second["datasets"] if new not in first["datasets"]]
+        self.assertEqual(changed, ["000001"])
+        with mock.patch.dict(atlas.SEARCH_MODEL, revision="another"):
+            self.search_embedded.clear()
+            self.failing = set()
+            self.run_update()
+        self.assertEqual(len(self.search_embedded), 39)
 
     def test_outage_or_large_drop_leaves_the_map_untouched(self):
         self.run_update()
