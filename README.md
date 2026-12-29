@@ -1,10 +1,10 @@
 # DANDI Semantic Atlas
 
-An interactive semantic map for discovering datasets in the [DANDI Archive](https://dandiarchive.org). Titles, descriptions, keywords, anatomy, species, approaches, techniques, and measured variables are embedded with a sentence-transformer (Qwen3-Embedding-0.6B), projected to 3D with UMAP, and grouped into topic regions with HDBSCAN. Cluster labels come from c-TF-IDF over each region's documents.
+An interactive semantic map for discovering datasets in the [DANDI Archive](https://dandiarchive.org). Titles, descriptions, keywords, anatomy, species, approaches, techniques, and measured variables are embedded with a sentence-transformer (Qwen3-Embedding-0.6B), projected to 3D with UMAP, and grouped into topic regions with HDBSCAN. Frequent terms for each region come from c-TF-IDF over its documents.
 
 **Live site:** [catalystneuro.github.io/dandi-semantic-atlas](https://catalystneuro.github.io/dandi-semantic-atlas/)
 
-Only Dandisets containing at least one file are included in the map.
+Only Dandisets containing at least one file are included in the map. Upload tests are left out; they are listed in `config/hidden_datasets.txt`. Topic names are written by hand in `config/topic_names.json`. Changes to either file show up after the next update.
 
 ## Sharing a view
 
@@ -45,7 +45,7 @@ As the archive grows, the original topics will describe it less well. To redraw 
 python scripts/build_dataset.py --refit
 ```
 
-A redraw can change every position, topic, and color.
+A redraw can change every position, topic, and color. Topics then go back to automatic names until `config/topic_names.json` is written for the new map.
 
 An update stops without changing the map if metadata requests fail for more than 2% of Dandisets, or if the number of datasets falls by more than 5%. Pass `--allow-shrink` if the drop is expected.
 

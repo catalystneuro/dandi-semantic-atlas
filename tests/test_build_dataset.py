@@ -38,6 +38,13 @@ class UpdateTest(unittest.TestCase):
         rows = [{"id": t, "label": f"T{t}", "count": 20, "color": "#000000", "terms": []} for t in (0, 1)]
         self.output.write_text(json.dumps({"generatedAt": "2026-01-01", "clusters": rows, "dandisets": points}))
         self.failing = set()
+        config = Path(folder.name) / "config"
+        config.mkdir()
+        (config / "hidden_datasets.txt").write_text("# comment\n999999  # not in the catalog\n")
+        (config / "topic_names.json").write_text(json.dumps({"fittedAt": "2026-01-01", "names": {"0": "Named"}}))
+        patch = mock.patch.object(atlas, "CONFIG", config)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def run_update(self, *flags):
         embedded = []
@@ -85,6 +92,22 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(len(embedded), 2)
         self.assertEqual(after["000001"], before["000001"])
         self.assertEqual(after["000002"][3], 1)
+
+    def test_topic_names_apply_only_to_the_map_they_were_written_for(self):
+        payload, _, _ = self.run_update()
+        self.assertEqual([row["label"] for row in payload["clusters"]], ["Named", "T1"])
+        with mock.patch("builtins.print"):
+            self.assertEqual(atlas.name_topics([{"id": 0, "label": "auto"}], "another date")[0]["label"], "auto")
+
+    def test_hidden_datasets_are_left_out(self):
+        (atlas.CONFIG / "hidden_datasets.txt").write_text("000004  # Test upload\n")
+        payload, positions, _ = self.run_update()
+        self.assertNotIn("000004", positions)
+        self.assertEqual(payload["total"], 39)
+
+    def test_species_spellings_are_merged(self):
+        raw = ["House mouse", "Mus musculus - House mouse", "Unidentified", "Apis mellifera - Honey bee"]
+        self.assertEqual(atlas.species_names(raw), ["Mus musculus - House mouse", "Apis mellifera - Honey bee"])
 
     def test_similar_lists_the_nearest_and_one_per_series(self):
         records = [{"id": name} for name in ("query", "near", "series1", "series2", "far")]

@@ -48,6 +48,25 @@ SAME_SERIES_SIMILARITY = 0.9
 # Abort, leaving the published map untouched, when DANDI looks unhealthy.
 MAX_FAILED_FRACTION = 0.02
 MAX_SHRINK_FRACTION = 0.05
+CONFIG = Path(__file__).resolve().parents[1] / "config"
+# DANDI holds several spellings for some species. Each one listed here is shown as the name
+# on the right, or left out if that is None.
+SPECIES_NAMES = {
+    "House mouse": "Mus musculus - House mouse",
+    "Human": "Homo sapiens - Human",
+    "Brown rat": "Rattus norvegicus - Norway rat",
+    "Rat; norway rat; rats; brown rat": "Rattus norvegicus - Norway rat",
+    "Rhesus monkey": "Macaca mulatta - Rhesus monkey",
+    "Macaca nemestrina": "Macaca nemestrina - Pig-tailed macaque",
+    "Macaca nemestrina - Pigtail macaque": "Macaca nemestrina - Pig-tailed macaque",
+    "Macaca fascicularis - Cynomolgus monkeys": "Macaca fascicularis - Cynomolgus monkey",
+    "Caenorhabditis elegans": "Caenorhabditis elegans - Roundworm",
+    "Danio rerio - Zebra fish": "Danio rerio - Zebrafish",
+    "Cricetulus griseus - Cricetulus aureus": "Cricetulus griseus - Chinese hamster",
+    "Oryctolagus cuniculus - Rabbits": "Oryctolagus cuniculus - Rabbit",
+    "Microtus ochrogaster - Prairie voles": "Microtus ochrogaster - Prairie vole",
+    "Unidentified": None,
+}
 # Curated, colorblind-friendlier base palette; extended procedurally if more topics appear.
 BASE_COLORS = ["#2c7a66", "#e07a4e", "#6b66a9", "#d6a73c", "#4386a6", "#a75873", "#76a657", "#8b6b4e", "#41a0a0", "#bc5960", "#8c65a4", "#c07a2c"]
 OUTLIER_COLOR = "#9aa4ae"
@@ -78,10 +97,30 @@ def names(items: list | None) -> list[str]:
     return [str(item.get("name", "")).strip() for item in (items or []) if isinstance(item, dict) and item.get("name")]
 
 
+def species_names(raw: list[str]) -> list[str]:
+    """One spelling per species, without repeats."""
+    return list(dict.fromkeys(name for name in (SPECIES_NAMES.get(value, value) for value in raw) if name))
+
+
+def hidden_datasets() -> set[str]:
+    lines = (CONFIG / "hidden_datasets.txt").read_text().splitlines()
+    return {line.split("#")[0].strip() for line in lines} - {""}
+
+
+def name_topics(rows: list[dict], fitted_at: str) -> list[dict]:
+    """Use the hand-written topic names, which belong to one particular fit of the map."""
+    config = json.loads((CONFIG / "topic_names.json").read_text())
+    if config["fittedAt"] != fitted_at:
+        print("config/topic_names.json was written for another map; using automatic topic names")
+        return rows
+    return [{**row, "label": config["names"].get(str(row["id"]), row["label"])} for row in rows]
+
+
 def fetch_metadata(record: dict) -> dict | None:
     """Return the map record for one Dandiset, or None if DANDI could not serve it."""
     identifier = record["identifier"]
     version = "draft" if record.get("draft_version") else (record.get("most_recent_published_version") or {}).get("version", "draft")
+    published = (record.get("most_recent_published_version") or {}).get("version")
     try:
         meta = get_json(f"{API}/dandisets/{identifier}/versions/{version}/")
     except Exception as exc:
@@ -110,11 +149,12 @@ def fetch_metadata(record: dict) -> dict | None:
     document = "\n".join(part for part in parts if part)
     return {
         "id": identifier, "title": title, "description": description, "document": document,
-        "authors": authors, "keywords": keywords, "species": species, "approaches": approaches, "techniques": techniques,
+        "authors": authors, "keywords": keywords, "species": species_names(species), "approaches": approaches, "techniques": techniques,
         "bytes": summary.get("numberOfBytes") or 0,
         "files": summary.get("numberOfFiles") or (record.get("draft_version") or record.get("most_recent_published_version") or {}).get("asset_count") or 0,
         "subjects": summary.get("numberOfSubjects") or 0, "modified": record.get("modified", ""),
-        "url": meta.get("url") or f"https://dandiarchive.org/dandiset/{identifier}/{version}",
+        # The map describes the draft, but people should land on the citable version if there is one.
+        "url": f"https://dandiarchive.org/dandiset/{identifier}/{published or version}",
     }
 
 
@@ -323,7 +363,8 @@ def main() -> None:
     old = {item["id"]: item for item in previous["dandisets"]} if previous else {}
     refit = args.refit or previous is None
 
-    catalog = get_catalog(args.limit)
+    hidden = hidden_datasets()
+    catalog = [record for record in get_catalog(args.limit) if record["identifier"] not in hidden]
     with ThreadPoolExecutor(max_workers=12) as pool:
         fetched = list(pool.map(fetch_metadata, catalog))
     failed = [record["identifier"] for record, result in zip(catalog, fetched) if result is None]
@@ -363,6 +404,7 @@ def main() -> None:
         cluster_rows = update_map(records, embeddings, previous, moved)
         fitted_at = previous.get("fittedAt") or previous["generatedAt"]
 
+    cluster_rows = name_topics(cluster_rows, fitted_at)
     add_similar(records, embeddings)
     payload = {"generatedAt": now, "fittedAt": fitted_at, "total": len(records), "method": METHOD, "clusters": cluster_rows, "dandisets": records}
     output.parent.mkdir(parents=True, exist_ok=True)
