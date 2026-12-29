@@ -44,7 +44,7 @@ jobs:
         run: python scripts/build_dataset.py ${{ inputs.refit && '--refit' || '' }}
       - name: Commit refreshed data
         run: |
-          git add public/data/dandisets.json state/embeddings.jsonl
+          git add public/data/dandisets.json public/data/search.json state/embeddings.jsonl
           if git diff --cached --quiet; then
             echo "Map data is already current"
             exit 0

@@ -1,7 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { combine } from "./meaning";
 import { buildIndex, search } from "./search";
+import { useRelated } from "./use-related";
 
 type Dandiset = {
   id: string; title: string; description: string; x: number; y: number; z: number;
@@ -59,9 +61,9 @@ function Description({ text }: { text: string }) {
   </>;
 }
 
-function MapCanvas({ data, groups, keyOf, activeKeys, matching, selected, onSelect, view, setView }: {
+function MapCanvas({ data, groups, keyOf, activeKeys, matching, searching, selected, onSelect, view, setView }: {
   data: ArchiveData; groups: Group[]; keyOf: (d: Dandiset) => string; activeKeys: Set<string>;
-  matching: Set<string> | null; selected: Dandiset | null; onSelect: (d: Dandiset) => void;
+  matching: Set<string> | null; searching: boolean; selected: Dandiset | null; onSelect: (d: Dandiset) => void;
   view: View; setView: React.Dispatch<React.SetStateAction<View>>;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -139,7 +141,7 @@ function MapCanvas({ data, groups, keyOf, activeKeys, matching, selected, onSele
       onPointerDown={(e) => { const hit = findPoint(e.clientX, e.clientY); if (hit) onSelect(hit); else { e.currentTarget.setPointerCapture(e.pointerId); drag.current = { x: e.clientX, y: e.clientY, rotX: view.rotX, rotY: view.rotY }; } }}
       onPointerUp={() => { drag.current = null; }} onPointerLeave={() => { drag.current = null; setHovered(null); }} />
     <div className="map-caption"><span className="pulse" /> {visible.length.toLocaleString()} {visible.length === 1 ? "dataset" : "datasets"} · drag to rotate</div>
-    {matching?.size === 0 && <div className="no-matches" role="status"><b>No datasets match this search</b><span>Try fewer or more general words.</span></div>}
+    {matching?.size === 0 && <div className="no-matches" role="status">{searching ? <b>Looking for related datasets…</b> : <><b>No datasets match this search</b><span>Try other words, or describe the data you need.</span></>}</div>}
     <div className="zoom-controls" aria-label="Map zoom controls">
       <button onClick={() => setView((v) => ({ ...v, zoom: Math.min(2.8, v.zoom * 1.22) }))} aria-label="Zoom in">+</button>
       <button onClick={() => setView((v) => ({ ...v, zoom: Math.max(.7, v.zoom / 1.22) }))} aria-label="Zoom out">−</button>
@@ -216,12 +218,16 @@ export default function Home() {
   }, [showAbout]);
 
   const index = useMemo(() => buildIndex(data?.dandisets ?? []), [data]);
-  const ranked = useMemo(() => search(index, query), [index, query]);
-  const matching = useMemo(() => (ranked ? new Set(ranked) : null), [ranked]);
   const byId = useMemo(() => new Map(data?.dandisets.map((d) => [d.id, d])), [data]);
+  const exact = useMemo(() => search(index, query), [index, query]);
+  // The word matches are shown at once; datasets related in meaning join them when they arrive.
+  const { related, status: meaningStatus } = useRelated(query);
+  const ranked = useMemo(() => exact && combine(exact, related).filter((id) => byId.has(id)), [exact, related, byId]);
+  const exactIds = useMemo(() => new Set(exact), [exact]);
+  const matching = useMemo(() => (ranked ? new Set(ranked) : null), [ranked]);
   const suggestions = useMemo(() => {
     if (!ranked || query.trim().length < 2) return [];
-    return ranked.slice(0, 5).map((id) => byId.get(id)!);
+    return ranked.slice(0, 20).map((id) => byId.get(id)!);
   }, [byId, ranked, query]);
 
   // The legend/coloring groups: topic regions straight from the data, or species derived on the fly.
@@ -273,10 +279,13 @@ export default function Home() {
       <div><p className="eyebrow">A semantic field guide</p><h1>Find data by following ideas.</h1><p>Each point is a Dandiset. Nearby datasets share scientific language, species, methods, and anatomy.</p></div>
       <div className="search-wrap" onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setSuggesting(false); }}
         onKeyDown={(e) => { if (e.key === "Escape") { setSuggesting(false); searchRef.current?.focus(); } }}>
-        <label htmlFor="search">Search titles, abstracts, authors, species, or methods</label>
-        <div className="search"><span>⌕</span><input id="search" ref={searchRef} value={query} autoComplete="off" onFocus={() => setSuggesting(true)} onChange={(e) => { setQuery(e.target.value); setSuggesting(true); }} onKeyDown={(e) => { if (e.key === "Enter") setSuggesting(false); }} placeholder="Try “hippocampus”, “zebrafish”, or “calcium imaging”" />
+        <label htmlFor="search">Search by word or describe the data you need</label>
+        <div className="search"><span>⌕</span><input id="search" ref={searchRef} value={query} autoComplete="off" onFocus={() => setSuggesting(true)} onChange={(e) => { setQuery(e.target.value); setSuggesting(true); }} onKeyDown={(e) => { if (e.key === "Enter") setSuggesting(false); }} placeholder="Try “zebrafish” or “how flies decide where to lay eggs”" />
           {query ? <button className="clear-search" onClick={() => { setQuery(""); searchRef.current?.focus(); }} aria-label="Clear search">×</button> : <kbd>/</kbd>}</div>
-        {suggesting && suggestions.length > 0 && <div className="suggestions" onMouseDown={(e) => e.preventDefault()}>{suggestions.map((d) => <button key={d.id} onClick={() => showDataset(d)}><span>{d.title}</span><small>DANDI:{d.id}</small></button>)}</div>}
+        {suggesting && query.trim().length > 1 && (suggestions.length > 0 || meaningStatus !== "ready") && <div className="suggestions" onMouseDown={(e) => e.preventDefault()}>
+          <div className="suggestion-list">{suggestions.map((d) => <button key={d.id} onClick={() => showDataset(d)}><span>{d.title}</span><small>{!exactIds.has(d.id) && <i>Related</i>}DANDI:{d.id}</small></button>)}</div>
+          {meaningStatus !== "ready" && <p role="status">{meaningStatus === "loading" ? "Looking for related datasets…" : "Related datasets are unavailable. Only exact word matches are shown."}</p>}
+        </div>}
       </div>
     </section>
     <section className="workspace">
@@ -289,7 +298,7 @@ export default function Home() {
         <div className="cluster-list">{groups.map((g) => <button key={g.key} className={activeKeys.has(g.key) ? "cluster active" : "cluster"} onClick={() => toggleGroup(g.key)}><span className="dot" style={{ background: g.color }} /><span><b>{g.label}</b><small>{g.count} datasets{g.terms.length ? ` · ${g.terms.slice(0, 3).join(", ")}` : ""}</small></span></button>)}</div>
         <div className="method-note"><b>How to read it</b><p>Distance suggests semantic similarity. Colors show {colorMode === "species" ? "the primary species of each dataset" : "machine-found topic regions"}.</p></div>
       </aside>
-      <MapCanvas data={data} groups={groups} keyOf={keyOf} activeKeys={activeKeys} matching={matching} selected={selected} onSelect={setSelected} view={view} setView={setView} />
+      <MapCanvas data={data} groups={groups} keyOf={keyOf} activeKeys={activeKeys} matching={matching} searching={meaningStatus === "loading"} selected={selected} onSelect={setSelected} view={view} setView={setView} />
       <aside className={selected ? "details open" : "details"} ref={detailsRef} tabIndex={-1} aria-label="Dataset details">
         {selected ? <>
           <button className="close" onClick={() => setSelected(null)} aria-label="Close details">×</button>
@@ -309,6 +318,6 @@ export default function Home() {
       </aside>
     </section>
     <footer><span>{data.method}</span><a href="https://github.com/catalystneuro/dandi-semantic-atlas" target="_blank" rel="noreferrer">Source on GitHub ↗</a><a href="https://github.com/dandi/dandi-archive" target="_blank" rel="noreferrer">About DANDI ↗</a></footer>
-    {showAbout && <div className="modal-backdrop" onMouseDown={() => setShowAbout(false)}><section className="modal" onMouseDown={(e) => e.stopPropagation()}><button className="close" onClick={() => setShowAbout(false)}>×</button><p className="eyebrow">About the atlas</p><h2>A map made from meaning</h2><p>DANDI Semantic Atlas turns titles, descriptions, keywords, anatomy, species, and experimental methods into a numerical representation. Dimensionality reduction places similar records near one another; clustering identifies broad topic regions.</p><p>The source metadata comes directly from the DANDI Archive and is rebuilt nightly. This is an exploratory aid, not a taxonomy or ranking.</p><button className="modal-done" onClick={() => setShowAbout(false)}>Start exploring</button></section></div>}
+    {showAbout && <div className="modal-backdrop" onMouseDown={() => setShowAbout(false)}><section className="modal" onMouseDown={(e) => e.stopPropagation()}><button className="close" onClick={() => setShowAbout(false)}>×</button><p className="eyebrow">About the atlas</p><h2>A map made from meaning</h2><p>DANDI Semantic Atlas turns titles, descriptions, keywords, anatomy, species, and experimental methods into a numerical representation. Dimensionality reduction places similar records near one another; clustering identifies broad topic regions.</p><p>Search finds exact words and datasets that are related in meaning. It runs in your browser, so your queries are not sent anywhere.</p><p>The source metadata comes directly from the DANDI Archive and is rebuilt nightly. This is an exploratory aid, not a taxonomy or ranking.</p><button className="modal-done" onClick={() => setShowAbout(false)}>Start exploring</button></section></div>}
   </main>;
 }

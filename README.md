@@ -6,6 +6,12 @@ An interactive semantic map for discovering datasets in the [DANDI Archive](http
 
 Only Dandisets containing at least one file are included in the map.
 
+## Search
+
+Search finds the exact words first and adds up to 20 datasets that are related in meaning, so a question such as "how flies decide where to lay eggs" works even if no dataset uses those words. Datasets found only by meaning are marked "Related" in the list.
+
+Search by meaning runs entirely in the browser with a small embedding model, [mdbr-leaf-ir](https://huggingface.co/MongoDB/mdbr-leaf-ir), so it needs no server and queries are never sent anywhere. The model is downloaded from Hugging Face the first time somebody searches, and the browser keeps it for later visits. If it cannot be loaded, exact word search still works. The dataset vectors are in `public/data/search.json` and are updated together with the map.
+
 ## Sharing a view
 
 The address bar follows what is on screen, so copying it shares the current search and dataset. For example, [`?dandiset=000054`](https://catalystneuro.github.io/dandi-semantic-atlas/?dandiset=000054) opens one Dandiset and [`?q=zebrafish&color=species`](https://catalystneuro.github.io/dandi-semantic-atlas/?q=zebrafish&color=species) opens a search colored by species.

@@ -35,6 +35,15 @@ EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 # Documents are title + abstract + metadata, almost always well under this; the cap
 # just bounds encode cost on the few very long descriptions.
 EMBED_MAX_TOKENS = 2048
+# Search by meaning runs in the visitor's browser, so it needs a much smaller model than the
+# map. The page reads the model, revision and prompt from the search file, which keeps the
+# queries comparable with the vectors stored there.
+SEARCH_MODEL = {
+    "model": "MongoDB/mdbr-leaf-ir",
+    "revision": "4262131b32c3182bd06e67e92ae69d7bd66e0c5c",
+    "queryPrompt": "Represent this sentence for searching relevant passages: ",
+    "maxTokens": 512,
+}
 METHOD = "Qwen3 embeddings · UMAP (3D) · HDBSCAN · c-TF-IDF"
 # How many embedding-space neighbors vote on the topic of a newly placed dataset.
 PLACE_NEIGHBORS = 10
@@ -182,16 +191,38 @@ def save_embeddings(path: Path, stored: dict[str, tuple[str, np.ndarray]]) -> No
     path.write_text("\n".join(lines) + "\n")
 
 
-def embed(documents: list[str]) -> np.ndarray:
+def embed(documents: list[str], model: str = EMBED_MODEL, max_tokens: int = EMBED_MAX_TOKENS, revision: str | None = None) -> np.ndarray:
     import torch
     from sentence_transformers import SentenceTransformer
 
-    print(f"embedding {len(documents)} documents with {EMBED_MODEL}…")
+    print(f"embedding {len(documents)} documents with {model}…")
     # The checkpoint is stored as bfloat16, which is emulated (and many times slower) on
     # CPUs without native support, including some GitHub runners. float32 is fast everywhere.
-    encoder = SentenceTransformer(EMBED_MODEL, model_kwargs={"dtype": torch.float32})
-    encoder.max_seq_length = EMBED_MAX_TOKENS
+    encoder = SentenceTransformer(model, revision=revision, model_kwargs={"dtype": torch.float32})
+    encoder.max_seq_length = max_tokens
     return encoder.encode(documents, normalize_embeddings=True, show_progress_bar=True)
+
+
+def update_search(path: Path, documents: dict[str, str], hashes: dict[str, str]) -> None:
+    """Write the vectors for search by meaning, embedding only new or changed text.
+
+    `hashes` names every dataset on the map. One that DANDI could not serve today has no
+    document, so it keeps the vector it had.
+    """
+    previous = json.loads(path.read_text()) if path.exists() else {}
+    same_model = {key: previous.get(key) for key in SEARCH_MODEL} == SEARCH_MODEL
+    rows = {row["id"]: row for row in previous["datasets"]} if same_model else {}
+    stale = [identifier for identifier, digest in hashes.items() if identifier in documents and rows.get(identifier, {}).get("hash") != digest]
+    if stale:
+        vectors = embed([documents[i] for i in stale], SEARCH_MODEL["model"], SEARCH_MODEL["maxTokens"], SEARCH_MODEL["revision"])
+        for identifier, vector in zip(stale, vectors):
+            # One byte per number is precise enough here. Only the direction of a vector matters.
+            small = np.round(vector / np.abs(vector).max() * 127).astype(np.int8)
+            rows[identifier] = {"id": identifier, "hash": hashes[identifier], "vector": base64.b64encode(small.tobytes()).decode()}
+    # One line per dataset, so git only has to store the lines that changed.
+    lines = ",\n".join(json.dumps(rows[identifier]) for identifier in sorted(hashes) if identifier in rows)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'{json.dumps(SEARCH_MODEL)[:-1]}, "datasets": [\n{lines}\n]}}\n')
 
 
 def place(vector: np.ndarray, anchor_vectors: np.ndarray, anchor_points: np.ndarray, anchor_labels: np.ndarray) -> tuple[np.ndarray, int]:
@@ -314,6 +345,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, help="Fetch only this many records (useful for previews)")
     parser.add_argument("--output", default="public/data/dandisets.json")
     parser.add_argument("--embeddings", default="state/embeddings.jsonl", help="Stored embeddings, reused for unchanged text")
+    parser.add_argument("--search", default="public/data/search.json", help="Vectors for search by meaning, reused for unchanged text")
     parser.add_argument("--refit", action="store_true", help="Redraw the whole map: every position, topic and color may change")
     parser.add_argument("--allow-shrink", action="store_true", help="Accept a large drop in the number of datasets")
     args = parser.parse_args()
@@ -369,6 +401,7 @@ def main() -> None:
     output.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
     if not args.limit:
         save_embeddings(embeddings_path, {item["id"]: stored[item["id"]] for item in records})
+        update_search(Path(args.search), documents, {item["id"]: hashes[item["id"]] for item in records})
     added = sum(item["id"] not in old for item in records)
     print(f"{'refitted' if refit else 'updated'} {len(records)} datasets ({len(stale)} embedded, {added} new, {len(moved)} moved, {len(failed)} fetch failures) in {output}")
 
