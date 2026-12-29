@@ -41,7 +41,7 @@ The GitHub workflow in `.github/workflows/update-dandisets.yml` does this every 
 
 ### Updating and redrawing the map
 
-The list of similar datasets is recalculated in every update. It compares the full embeddings, which are more precise than distances on the 3D map, and shows one entry from each near-identical series.
+The list of similar datasets is recalculated in every update. It compares the full embeddings of both the map model and the search model, which are more precise than distances on the 3D map, and shows one entry from each near-identical series.
 
 An ordinary update keeps the map stable. Datasets that are already on the map keep their position and topic. New datasets are embedded and placed next to their nearest neighbors, as are existing ones whose text has changed substantially. Embeddings are stored in `state/embeddings.jsonl`, so unchanged text is never embedded twice.
 
